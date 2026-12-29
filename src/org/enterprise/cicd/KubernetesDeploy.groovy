@@ -17,6 +17,7 @@ class KubernetesDeploy implements Serializable {
 
         def environmentName = config.get('environmentName', 'dev')
         def namespace = config.get('namespace', environmentName)
+        def allowInitialDeployment = config.get('allowInitialDeployment', false)
 
         def deploymentName = config.get('deploymentName', 'cicd-demo')
         def serviceName = config.get('serviceName', 'cicd-demo')
@@ -46,7 +47,7 @@ class KubernetesDeploy implements Serializable {
                     steps.echo "Starting Enterprise Kubernetes Deployment for ${environmentName.toUpperCase()}"
 
                     // PHASE 1: Protect the target environment.
-                    def allowedEnvironments = ['dev', 'qa']
+                    def allowedEnvironments = ['dev', 'qa', 'prod']
 
                     if (!(environmentName in allowedEnvironments)) {
                         steps.error("Unsupported deployment environment: ${environmentName}")
@@ -57,6 +58,10 @@ class KubernetesDeploy implements Serializable {
                                 "Environment and namespace mismatch. " +
                                         "Environment: ${environmentName}, Namespace: ${namespace}"
                         )
+                    }
+
+                    if (allowInitialDeployment && environmentName != 'prod') {
+                        steps.error('Initial deployment override is permitted only for Production.')
                     }
 
                     if (!(deploymentName ==~ /[a-z0-9]([-a-z0-9]*[a-z0-9])?/)) {
@@ -137,35 +142,57 @@ class KubernetesDeploy implements Serializable {
                     // PHASE 4: Verify namespace.
                     steps.bat("kubectl get namespace ${namespace}")
 
-                    // PHASE 5: Verify existing Deployment and container.
-                    steps.bat("kubectl get deployment ${deploymentName} -n ${namespace}")
-
-                    def existingContainer = steps.bat(
-                            script: "@echo off\r\nkubectl get deployment ${deploymentName} -n ${namespace} -o jsonpath=\"{.spec.template.spec.containers[?(@.name=='${containerName}')].name}\"",
+                    // PHASE 5: Detect an existing Deployment. Only explicitly authorized
+                    // first-time Production deployment may proceed when it is absent.
+                    def existingDeployment = steps.bat(
+                            script: "@echo off\r\nkubectl get deployment ${deploymentName} -n ${namespace} --ignore-not-found -o name",
                             returnStdout: true
                     ).trim()
 
-                    if (existingContainer != containerName) {
-                        steps.error("Container ${containerName} was not found in Deployment ${deploymentName}")
+                    def initialDeployment = !existingDeployment
+                    def previousImage = ''
+                    def previousRevision = ''
+
+                    if (initialDeployment) {
+                        steps.echo "No existing Deployment found in ${namespace}."
+
+                        if (environmentName != 'prod' || allowInitialDeployment != true) {
+                            steps.error(
+                                    'Initial deployment is permitted only for explicitly authorized Production deployment.'
+                            )
+                        }
+
+                        steps.echo 'Authorized initial Production deployment.'
+                    } else {
+                        steps.echo "Existing Deployment found: ${existingDeployment}"
+
+                        def existingContainer = steps.bat(
+                                script: "@echo off\r\nkubectl get deployment ${deploymentName} -n ${namespace} -o jsonpath=\"{.spec.template.spec.containers[?(@.name=='${containerName}')].name}\"",
+                                returnStdout: true
+                        ).trim()
+
+                        if (existingContainer != containerName) {
+                            steps.error("Container ${containerName} was not found in Deployment ${deploymentName}")
+                        }
+
+                        // Capture the known-good image before changing anything.
+                        previousImage = steps.bat(
+                                script: "@echo off\r\nkubectl get deployment ${deploymentName} -n ${namespace} -o jsonpath=\"{.spec.template.spec.containers[?(@.name=='${containerName}')].image}\"",
+                                returnStdout: true
+                        ).trim()
+
+                        previousRevision = steps.bat(
+                                script: "@echo off\r\nkubectl get deployment ${deploymentName} -n ${namespace} -o jsonpath=\"{.metadata.annotations.deployment\\.kubernetes\\.io/revision}\"",
+                                returnStdout: true
+                        ).trim()
+
+                        if (!previousImage) {
+                            steps.error('Unable to capture the previous Deployment image. Deployment aborted.')
+                        }
+
+                        steps.echo "Previous image captured: ${previousImage}"
+                        steps.echo "Previous Deployment revision: ${previousRevision ?: 'unknown'}"
                     }
-
-                    // PHASE 5A: Capture the known-good image before changing anything.
-                    def previousImage = steps.bat(
-                            script: "@echo off\r\nkubectl get deployment ${deploymentName} -n ${namespace} -o jsonpath=\"{.spec.template.spec.containers[?(@.name=='${containerName}')].image}\"",
-                            returnStdout: true
-                    ).trim()
-
-                    def previousRevision = steps.bat(
-                            script: "@echo off\r\nkubectl get deployment ${deploymentName} -n ${namespace} -o jsonpath=\"{.metadata.annotations.deployment\\.kubernetes\\.io/revision}\"",
-                            returnStdout: true
-                    ).trim()
-
-                    if (!previousImage) {
-                        steps.error('Unable to capture the previous Deployment image. Deployment aborted.')
-                    }
-
-                    steps.echo "Previous image captured: ${previousImage}"
-                    steps.echo "Previous Deployment revision: ${previousRevision ?: 'unknown'}"
 
                     // PHASE 6: Render the new image into a temporary manifest.
                     steps.echo 'Rendering Deployment manifest with immutable image'
@@ -197,8 +224,6 @@ class KubernetesDeploy implements Serializable {
                     def availableReplicas = ''
 
                     // PHASES 9-11: Deploy, verify rollout, and verify application health.
-                    // Any failure after the Deployment apply attempt triggers restoration
-                    // of the previously captured image.
                     try {
                         steps.echo 'Applying Deployment with new image...'
                         steps.bat("kubectl apply -f \"${renderedDeploymentPath}\"")
@@ -238,30 +263,47 @@ class KubernetesDeploy implements Serializable {
 
                     } catch (Exception deploymentFailure) {
                         steps.echo '================================================'
-                        steps.echo "${environmentName.toUpperCase()} DEPLOYMENT FAILED - AUTOMATIC ROLLBACK STARTING"
+                        steps.echo "${environmentName.toUpperCase()} DEPLOYMENT FAILED - RECOVERY STARTING"
                         steps.echo '================================================'
                         steps.echo "Deployment failure: ${deploymentFailure.getMessage()}"
-                        steps.echo "Restoring previously deployed image: ${previousImage}"
 
                         try {
-                            // This is deliberately unconditional. Setting the same image
-                            // is safe if the failed apply did not change the Deployment.
-                            rollbackDeployment(
-                                    environmentName,
-                                    namespace,
-                                    deploymentName,
-                                    serviceName,
-                                    containerName,
-                                    previousImage,
-                                    expectedReplicas,
-                                    rolloutTimeoutSeconds,
-                                    healthCheckPort
-                            )
-                        } catch (Exception rollbackFailure) {
+                            if (initialDeployment) {
+                                // No previous version exists. Remove only the newly created
+                                // Deployment; keep the Service for a safe retry.
+                                steps.echo 'Initial Production deployment failed. Removing the newly created Deployment.'
+                                steps.bat("kubectl delete deployment ${deploymentName} -n ${namespace} --ignore-not-found --wait=true")
+
+                                def remainingDeployment = steps.bat(
+                                        script: "@echo off\r\nkubectl get deployment ${deploymentName} -n ${namespace} --ignore-not-found -o name",
+                                        returnStdout: true
+                                ).trim()
+
+                                if (remainingDeployment) {
+                                    steps.error('Initial deployment cleanup could not verify Deployment removal.')
+                                }
+
+                                steps.echo 'Initial Production Deployment cleanup completed. Service retained for retry.'
+                            } else {
+                                steps.echo "Restoring previously deployed image: ${previousImage}"
+
+                                rollbackDeployment(
+                                        environmentName,
+                                        namespace,
+                                        deploymentName,
+                                        serviceName,
+                                        containerName,
+                                        previousImage,
+                                        expectedReplicas,
+                                        rolloutTimeoutSeconds,
+                                        healthCheckPort
+                                )
+                            }
+                        } catch (Exception recoveryFailure) {
                             steps.echo '!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!'
-                            steps.echo "AUTOMATIC ${environmentName.toUpperCase()} ROLLBACK FAILED"
+                            steps.echo "AUTOMATIC ${environmentName.toUpperCase()} RECOVERY FAILED"
                             steps.echo '!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!'
-                            steps.echo "Rollback failure: ${rollbackFailure.getMessage()}"
+                            steps.echo "Recovery failure: ${recoveryFailure.getMessage()}"
                             steps.echo 'Manual investigation is required. Current Deployment state:'
 
                             // Best-effort diagnostics must not replace the original failure.
@@ -270,7 +312,7 @@ class KubernetesDeploy implements Serializable {
                                 steps.bat("kubectl get pods -n ${namespace} -l app=${deploymentName} -o wide")
                                 steps.bat("kubectl get events -n ${namespace} --sort-by=.lastTimestamp")
                             } catch (Exception diagnosticFailure) {
-                                steps.echo "Could not collect all rollback diagnostics: ${diagnosticFailure.getMessage()}"
+                                steps.echo "Could not collect all recovery diagnostics: ${diagnosticFailure.getMessage()}"
                             }
                         }
 
@@ -296,6 +338,7 @@ class KubernetesDeploy implements Serializable {
                             imageTag: imageTag,
                             previousImage: previousImage,
                             previousRevision: previousRevision,
+                            initialDeployment: initialDeployment,
                             gitCommit: gitCommit,
                             readyReplicas: readyReplicas.toInteger(),
                             availableReplicas: availableReplicas.toInteger(),
@@ -407,8 +450,8 @@ try {
         -ArgumentList @(
             'port-forward',
             '-n', \$namespace,
-            \"service/\$serviceName\",
-            \"\${localPort}:8080\",
+            "service/\$serviceName",
+            "\${localPort}:8080",
             '--address=127.0.0.1'
         ) `
         -PassThru `
@@ -423,7 +466,7 @@ try {
 
         try {
             \$null = Invoke-RestMethod `
-                -Uri \"http://127.0.0.1:\$localPort/actuator/health/readiness\" `
+                -Uri "http://127.0.0.1:\$localPort/actuator/health/readiness" `
                 -TimeoutSec 3
 
             \$forwardReady = \$true
@@ -441,7 +484,7 @@ try {
     Write-Host '${checkLabel} readiness endpoint: UP'
 
     \$null = Invoke-RestMethod `
-        -Uri \"http://127.0.0.1:\$localPort/actuator/health/liveness\" `
+        -Uri "http://127.0.0.1:\$localPort/actuator/health/liveness" `
         -TimeoutSec 5
 
     Write-Host '${checkLabel} liveness endpoint: UP'
