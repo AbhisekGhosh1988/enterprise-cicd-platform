@@ -1,12 +1,36 @@
 
 package org.enterprise.cicd
 
+import com.cloudbees.groovy.cps.NonCPS
+
 class DockerBuild implements Serializable {
 
     private final def steps
 
     DockerBuild(def steps) {
         this.steps = steps
+    }
+
+    /**
+     * Extract the immutable SHA-256 digest from Docker push output.
+     *
+     * The regex Matcher is created and consumed inside this
+     * NonCPS method so it does not remain in Jenkins CPS state.
+     */
+    @NonCPS
+    private static String extractImageDigest(String pushOutput) {
+
+        if (pushOutput == null || pushOutput.isBlank()) {
+            return null
+        }
+
+        def matcher = pushOutput =~ /digest:\s*(sha256:[0-9a-fA-F]{64})/
+
+        if (matcher.find()) {
+            return matcher.group(1)
+        }
+
+        return null
     }
 
     def run(Map config = [:]) {
@@ -31,7 +55,7 @@ class DockerBuild implements Serializable {
                 'ghcr-publish-token'
         )
 
-        // Initialize digest so it is available in the return map.
+        // Initialize digest for both publish and non-publish executions.
         def imageDigest = null
 
         steps.stage('Docker Image Build') {
@@ -108,21 +132,19 @@ class DockerBuild implements Serializable {
                                     ).trim()
 
                                     // Extract immutable registry digest.
-                                    def digestMatcher =
-                                            pushOutput =~ /digest:\s*(sha256:[0-9a-fA-F]{64})/
+                                    imageDigest = extractImageDigest(pushOutput)
 
-                                    if (!digestMatcher.find()) {
+                                    if (!imageDigest) {
                                         steps.error(
                                                 'Unable to extract immutable image digest from Docker push output.'
                                         )
                                     }
 
-                                    imageDigest = digestMatcher.group(1)
-
                                     steps.echo "Published image digest: ${imageDigest}"
 
                                     steps.echo 'Verifying published image manifest'
 
+                                    // Verify while registry credentials are still active.
                                     steps.bat(
                                             "docker manifest inspect \"${imageTag}\""
                                     )
