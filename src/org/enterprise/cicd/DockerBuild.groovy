@@ -15,18 +15,24 @@ class DockerBuild implements Serializable {
         def imageName = config.get('imageName', 'cicd-demo')
         def imageRegistry = config.get('imageRegistry', 'ghcr.io')
         def dockerfile = config.get('dockerfile', 'Dockerfile')
+
         def jarPath = config.get(
                 'jarPath',
                 'target/cicd-demo-0.0.1-SNAPSHOT.jar'
         )
+
         def timeoutMinutes = config.get('timeoutMinutes', 15)
 
-        // Publishing is opt-in. Existing validation jobs remain local-only.
+        // Publishing is opt-in.
         def publish = config.get('publish', false)
+
         def registryCredentialId = config.get(
                 'registryCredentialId',
                 'ghcr-publish-token'
         )
+
+        // Initialize digest so it is available in the return map.
+        def imageDigest = null
 
         steps.stage('Docker Image Build') {
 
@@ -61,13 +67,18 @@ class DockerBuild implements Serializable {
                         steps.error('Invalid Git commit SHA')
                     }
 
-                    def imageTag = "${imageRegistry}/${imageName}:${gitCommit}"
+                    def imageTag =
+                            "${imageRegistry}/${imageName}:${gitCommit}"
 
                     steps.echo "Building Docker image: ${imageTag}"
 
-                    steps.bat "docker build -f \"${dockerfile}\" -t \"${imageTag}\" ."
+                    steps.bat(
+                            "docker build -f \"${dockerfile}\" -t \"${imageTag}\" ."
+                    )
 
-                    steps.bat "docker image inspect \"${imageTag}\""
+                    steps.bat(
+                            "docker image inspect \"${imageTag}\""
+                    )
 
                     if (publish) {
 
@@ -91,11 +102,30 @@ class DockerBuild implements Serializable {
 
                                     steps.echo "Publishing Docker image: ${imageTag}"
 
-                                    steps.bat "docker push \"${imageTag}\""
+                                    def pushOutput = steps.bat(
+                                            script: "@echo off\r\ndocker push \"${imageTag}\"",
+                                            returnStdout: true
+                                    ).trim()
+
+                                    // Extract immutable registry digest.
+                                    def digestMatcher =
+                                            pushOutput =~ /digest:\s*(sha256:[0-9a-fA-F]{64})/
+
+                                    if (!digestMatcher.find()) {
+                                        steps.error(
+                                                'Unable to extract immutable image digest from Docker push output.'
+                                        )
+                                    }
+
+                                    imageDigest = digestMatcher.group(1)
+
+                                    steps.echo "Published image digest: ${imageDigest}"
 
                                     steps.echo 'Verifying published image manifest'
 
-                                    steps.bat "docker manifest inspect \"${imageTag}\""
+                                    steps.bat(
+                                            "docker manifest inspect \"${imageTag}\""
+                                    )
 
                                     steps.echo 'GHCR IMAGE PUBLISHED AND VERIFIED SUCCESSFULLY'
 
@@ -110,17 +140,20 @@ class DockerBuild implements Serializable {
                                 }
                             }
                         }
+
                     } else {
+
                         steps.echo 'GHCR publishing disabled. Image remains local.'
                     }
 
                     steps.echo 'DOCKER IMAGE BUILD COMPLETED SUCCESSFULLY'
 
                     return [
-                            imageName: imageName,
-                            imageTag: imageTag,
-                            gitCommit: gitCommit,
-                            published: publish
+                            imageName  : imageName,
+                            imageTag   : imageTag,
+                            gitCommit  : gitCommit,
+                            imageDigest: imageDigest,
+                            published  : publish
                     ]
                 }
             }
