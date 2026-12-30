@@ -367,9 +367,19 @@ class KubernetesDeploy implements Serializable {
                             }
 
                             // Preserve structured recovery metadata for the control-plane callback.
+                            Integer observedReadyReplicas =
+                                    readyReplicas?.isInteger() ? readyReplicas.toInteger() : null
+                            Integer observedAvailableReplicas =
+                                    availableReplicas?.isInteger() ? availableReplicas.toInteger() : null
+
                             throw new DeploymentFailureException(
-                                    deploymentFailure.getMessage(), deploymentFailure,
-                                    previousImage ?: null, rollbackPerformed, rollbackSucceeded
+                                    deploymentFailure.getMessage(),
+                                    deploymentFailure,
+                                    previousImage ?: null,
+                                    rollbackPerformed as boolean,
+                                    rollbackSucceeded,
+                                    observedReadyReplicas,
+                                    observedAvailableReplicas
                             )
                         }
 
