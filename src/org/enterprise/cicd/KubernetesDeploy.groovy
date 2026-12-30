@@ -31,6 +31,7 @@ class KubernetesDeploy implements Serializable {
         )
 
         def imageTag = config.get('imageTag', '')
+        def imageReference = config.get('imageReference', '')
         def gitCommit = config.get('gitCommit', '')
 
         def expectedReplicas = config.get('expectedReplicas', 2)
@@ -93,23 +94,50 @@ class KubernetesDeploy implements Serializable {
                         steps.error('Pipeline timeout must be a positive integer')
                     }
 
-                    if (!(gitCommit ==~ /[0-9a-f]{12}/)) {
-                        steps.error('Git commit must be a 12-character lowercase SHA')
-                    }
-
                     if (!(imageRepository ==~ /[a-z0-9.-]+(\/[a-z0-9._-]+)+/)) {
                         steps.error('Invalid image repository')
                     }
 
-                    def expectedImage = "${imageRepository}:${gitCommit}"
-                    if (imageTag != expectedImage) {
-                        steps.error("Image tag mismatch. Expected ${expectedImage}, received ${imageTag}")
+                    def targetImage
+
+                    if (imageReference) {
+
+                        // Immutable image deployment.
+                        if (!(imageReference ==~
+                                /[a-z0-9.-]+(\/[a-z0-9._-]+)+@sha256:[0-9a-f]{64}/)) {
+                            steps.error('Invalid immutable image reference')
+                        }
+
+                        def expectedPrefix = "${imageRepository}@"
+
+                        if (!imageReference.startsWith(expectedPrefix)) {
+                            steps.error('Image repository does not match registered application repository')
+                        }
+
+                        targetImage = imageReference
+
+                    } else {
+
+                        // Preserve existing Git commit-based deployments.
+                        if (!(gitCommit ==~ /[0-9a-f]{12}/)) {
+                            steps.error('Git commit must be a 12-character lowercase SHA')
+                        }
+
+                        def expectedImage = "${imageRepository}:${gitCommit}"
+
+                        if (imageTag != expectedImage) {
+                            steps.error(
+                                    "Image tag mismatch. Expected ${expectedImage}, received ${imageTag}"
+                            )
+                        }
+
+                        targetImage = imageTag
                     }
 
                     steps.echo "Target namespace: ${namespace}"
                     steps.echo "Deployment: ${deploymentName}"
                     steps.echo "Service: ${serviceName}"
-                    steps.echo "Image: ${imageTag}"
+                    steps.echo "Image: ${targetImage}"
                     steps.echo "Expected replicas: ${expectedReplicas}"
 
                     // PHASE 2: Locate manifests.
@@ -201,8 +229,10 @@ class KubernetesDeploy implements Serializable {
                     def renderedDeploymentPath = "${renderedDirectory}/${environmentName}-deployment-rendered.yaml"
 
                     steps.bat('if not exist target\\k8s mkdir target\\k8s')
-                    steps.bat("kubectl set image -f \"${deploymentPath}\" ${containerName}=${imageTag} --local -o yaml > \"${renderedDeploymentPath}\"")
-
+                    steps.bat(
+                            "kubectl set image -f \"${deploymentPath}\" " +
+                                    "${containerName}=${targetImage} --local -o yaml > \"${renderedDeploymentPath}\""
+                    )
                     if (!steps.fileExists(renderedDeploymentPath)) {
                         steps.error('Rendered Deployment manifest was not created')
                     }
@@ -343,6 +373,8 @@ class KubernetesDeploy implements Serializable {
                             readyReplicas: readyReplicas.toInteger(),
                             availableReplicas: availableReplicas.toInteger(),
                             healthCheckPassed: true,
+                            deployedImage: targetImage,
+                            imageReference: targetImage,
                             deployed: true
                     ]
                 }
