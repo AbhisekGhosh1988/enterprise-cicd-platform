@@ -478,46 +478,59 @@ class KubernetesDeploy implements Serializable {
      * Checks readiness and liveness through a temporary kubectl port-forward.
      * The port-forward process is always stopped in the finally block.
      */
+
     private void verifyHttpHealth(
             String namespace,
             String serviceName,
             Integer healthCheckPort,
             String checkLabel
     ) {
-        steps.powershell(
-                script: """
-\\$ErrorActionPreference = 'Stop'
-\\$namespace = '${namespace}'
-\\$serviceName = '${serviceName}'
-\\$localPort = ${healthCheckPort}
-\\$forward = \\$null
+        steps.withEnv([
+                "K8S_NAMESPACE=${namespace}",
+                "K8S_SERVICE_NAME=${serviceName}",
+                "K8S_LOCAL_PORT=${healthCheckPort}",
+                "K8S_CHECK_LABEL=${checkLabel}"
+        ]) {
+            steps.powershell(
+                    script: '''
+$ErrorActionPreference = 'Stop'
+
+$namespace = $env:K8S_NAMESPACE
+$serviceName = $env:K8S_SERVICE_NAME
+$localPort = $env:K8S_LOCAL_PORT
+$checkLabel = $env:K8S_CHECK_LABEL
+
+$forward = $null
 
 try {
-    \\$forward = Start-Process `
+    Write-Host "Starting port-forward for service/$serviceName"
+
+    $forward = Start-Process `
         -FilePath 'kubectl' `
         -ArgumentList @(
             'port-forward',
-            '-n', \\$namespace,
-            "service/\\$serviceName",
-            "\\${localPort}:8080",
+            '-n', $namespace,
+            "service/$serviceName",
+            "${localPort}:8080",
             '--address=127.0.0.1'
         ) `
         -PassThru `
         -WindowStyle Hidden
 
-    \\$forwardReady = \\$false
+    $forwardReady = $false
 
-    for (\\$i = 0; \\$i -lt 30; \\$i++) {
-        if (\\$forward.HasExited) {
+    for ($i = 0; $i -lt 30; $i++) {
+
+        if ($forward.HasExited) {
             throw 'kubectl port-forward exited unexpectedly.'
         }
 
         try {
-            \\$null = Invoke-RestMethod `
-                -Uri "http://127.0.0.1:\\$localPort/actuator/health/readiness" `
+            $null = Invoke-RestMethod `
+                -Uri "http://127.0.0.1:${localPort}/actuator/health/readiness" `
                 -TimeoutSec 3
 
-            \\$forwardReady = \\$true
+            $forwardReady = $true
             break
         }
         catch {
@@ -525,26 +538,28 @@ try {
         }
     }
 
-    if (-not \\$forwardReady) {
+    if (-not $forwardReady) {
         throw 'Application readiness HTTP check failed.'
     }
 
-    Write-Host '${checkLabel} readiness endpoint: UP'
+    Write-Host "$checkLabel readiness endpoint: UP"
 
-    \\$null = Invoke-RestMethod `
-        -Uri "http://127.0.0.1:\\$localPort/actuator/health/liveness" `
+    $null = Invoke-RestMethod `
+        -Uri "http://127.0.0.1:${localPort}/actuator/health/liveness" `
         -TimeoutSec 5
 
-    Write-Host '${checkLabel} liveness endpoint: UP'
-    Write-Host '${checkLabel} HTTP HEALTH CHECKS PASSED'
+    Write-Host "$checkLabel liveness endpoint: UP"
+    Write-Host "$checkLabel HTTP HEALTH CHECKS PASSED"
 }
 finally {
-    if (\\$null -ne \\$forward -and -not \\$forward.HasExited) {
-        Stop-Process -Id \\$forward.Id -Force
+    if ($null -ne $forward -and -not $forward.HasExited) {
+        Stop-Process -Id $forward.Id -Force
         Write-Host 'Temporary port-forward stopped.'
     }
 }
-"""
-        )
+'''
+            )
+        }
     }
+
 }
