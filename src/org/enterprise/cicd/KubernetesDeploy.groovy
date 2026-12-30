@@ -194,6 +194,8 @@ class KubernetesDeploy implements Serializable {
                         def initialDeployment = !existingDeployment
                         def previousImage = ''
                         def previousRevision = ''
+                        def rollbackPerformed = false
+                        def rollbackSucceeded = null
 
                         if (initialDeployment) {
                             steps.echo "No existing Deployment found in ${namespace}."
@@ -307,6 +309,7 @@ class KubernetesDeploy implements Serializable {
                             verifyHttpHealth(namespace, serviceName, healthCheckPort, 'APPLICATION')
 
                         } catch (Exception deploymentFailure) {
+                            rollbackPerformed = !initialDeployment && previousImage
                             steps.echo '================================================'
                             steps.echo "${environmentName.toUpperCase()} DEPLOYMENT FAILED - RECOVERY STARTING"
                             steps.echo '================================================'
@@ -343,8 +346,10 @@ class KubernetesDeploy implements Serializable {
                                             rolloutTimeoutSeconds,
                                             healthCheckPort
                                     )
+                                    rollbackSucceeded = true
                                 }
                             } catch (Exception recoveryFailure) {
+                                if (rollbackPerformed) rollbackSucceeded = false
                                 steps.echo '!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!'
                                 steps.echo "AUTOMATIC ${environmentName.toUpperCase()} RECOVERY FAILED"
                                 steps.echo '!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!'
@@ -361,8 +366,11 @@ class KubernetesDeploy implements Serializable {
                                 }
                             }
 
-                            // Fail the pipeline with the original deployment exception.
-                            throw deploymentFailure
+                            // Preserve structured recovery metadata for the control-plane callback.
+                            throw new DeploymentFailureException(
+                                    deploymentFailure.getMessage(), deploymentFailure,
+                                    previousImage ?: null, rollbackPerformed, rollbackSucceeded
+                            )
                         }
 
                         // PHASE 12: Final verification after all deployment checks pass.
